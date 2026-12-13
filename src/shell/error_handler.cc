@@ -6,13 +6,10 @@
 #include <filesystem>
 #include <intrin.h>
 #include <string>
-#include <thread>
 
 #include "build_info.h"
 #include "config.h"
-#include "utils.h"
 
-#include "sentry.h"
 #include "spdlog/spdlog.h"
 
 #include <signal.h>
@@ -192,14 +189,6 @@ __declspec(noinline) void capture_synthetic_crash(DWORD code) {
     DWORD64 terminate_frame =
         g_terminate_tid == GetCurrentThreadId() ? g_terminate_frame : 0;
     write_crash_marker(&record, &context, terminate_frame, !terminate_frame);
-
-    EXCEPTION_POINTERS exception_pointers;
-    exception_pointers.ContextRecord = &context;
-    exception_pointers.ExceptionRecord = &record;
-
-    sentry_ucontext_t uctx;
-    uctx.exception_ptrs = exception_pointers;
-    sentry_handle_exception(&uctx);
 }
 
 void handle_sigabrt(int signum) {
@@ -245,14 +234,6 @@ LONG WINAPI fallback_filter(EXCEPTION_POINTERS *ep) {
                              : EXCEPTION_CONTINUE_SEARCH;
 }
 
-sentry_value_t on_crash(const sentry_ucontext_t *uctx, sentry_value_t event,
-                        void *) {
-    if (uctx)
-        write_crash_marker(uctx->exception_ptrs.ExceptionRecord,
-                           uctx->exception_ptrs.ContextRecord, 0, false);
-    return event;
-}
-
 void prepare_crash_marker() {
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -273,32 +254,6 @@ void prepare_crash_marker() {
     std::filesystem::remove(path, ec);
     wcsncpy_s(g_marker_path, path.c_str(), _TRUNCATE);
 }
-void init_sentry() {
-    sentry_options_t *options = sentry_options_new();
-    if (!GetEnvironmentVariableA("SENTRY_DSN", nullptr, 0)) {
-        sentry_options_set_dsn(
-            options, "https://"
-                     "159f800f906ad4d9e04d139d5db21fbd@o4510630644744192."
-                     "ingest.de.sentry.io/4510987356274768");
-    }
-
-    sentry_options_set_release(options, "breeze-shell@" BREEZE_VERSION);
-    sentry_options_set_environment(options, "production");
-
-    auto db_path = mb_shell::config::data_directory() / ".sentry-native";
-    sentry_options_set_database_pathw(options, db_path.c_str());
-    sentry_options_set_handler_path(options, nullptr);
-    sentry_options_set_on_crash(options, on_crash, nullptr);
-
-    if (sentry_init(options) != 0) {
-        spdlog::error("sentry_init failed, only local crash markers remain");
-        return;
-    }
-    sentry_set_tag("git_commit", BREEZE_GIT_COMMIT_HASH);
-    sentry_set_tag("git_branch", BREEZE_GIT_BRANCH_NAME);
-    sentry_set_tag("windows_version",
-                   mb_shell::is_win11_or_later() ? "11+" : "10-");
-}
 } // namespace
 
 void mb_shell::install_error_handlers() {
@@ -308,22 +263,10 @@ void mb_shell::install_error_handlers() {
     g_previous_sigabrt_handler = signal(SIGABRT, handle_sigabrt);
     _set_purecall_handler(handle_purecall);
     _set_invalid_parameter_handler(handle_invalid_parameter);
-
-    /* sentry_init 会调 WinHttpOpen, 在 DllMain 的 loader lock 下会死锁 */
-    std::thread(init_sentry).detach();
 }
 
 void mb_shell::report_warning(const char *message) {
-    sentry_value_t event = sentry_value_new_event();
-    sentry_value_set_by_key(event, "level", sentry_value_new_string("warning"));
-
-    sentry_value_t exc = sentry_value_new_exception("Warning", message);
-    sentry_value_t stacktrace = sentry_value_new_stacktrace(nullptr, 0);
-    sentry_value_set_by_key(exc, "stacktrace", stacktrace);
-    sentry_value_set_by_key(event, "exception", sentry_value_new_list());
-    sentry_value_append(sentry_value_get_by_key(event, "exception"), exc);
-
-    sentry_capture_event(event);
+    spdlog::warn("{}", message);
 }
 
 void mb_shell::cleanup_error_handlers() {
@@ -331,6 +274,4 @@ void mb_shell::cleanup_error_handlers() {
         signal(SIGABRT, g_previous_sigabrt_handler);
         g_previous_sigabrt_handler = nullptr;
     }
-
-    sentry_close();
 }

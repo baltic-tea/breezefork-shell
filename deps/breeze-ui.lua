@@ -6,7 +6,7 @@ package("breeze-glfw")
 local BREEZE_UI_VER = "2026.10.12+1"
 local BREEZE_UI_HASH = "624696fa4a0d8059e33ed38d9dd0a6ac4f3f2f91"
 local BREEZE_UI_LOCAL_PATH = path.join(os.scriptdir(), "..", "..", "breeze-ui")
-local USE_LOCAL_BREEZE_UI = os.exists(BREEZE_UI_LOCAL_PATH)
+local USE_LOCAL_BREEZE_UI = os.getenv("BREEZE_USE_LOCAL_DEPS") == "1" and os.exists(BREEZE_UI_LOCAL_PATH)
 
 package("breeze-nanosvg")
     if USE_LOCAL_BREEZE_UI then

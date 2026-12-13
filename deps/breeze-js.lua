@@ -1,7 +1,7 @@
 local BREEZE_JS_VERSION = "2026.10.05"
 local BREEZE_JS_HASH = "c7707c90c835e92ed17c84a5c9f0d4e3dc82e603"
 local BREEZE_JS_SOURCEDIR = path.join(os.scriptdir(), "../", "../breeze-js")
-local USE_LOCAL = os.exists(BREEZE_JS_SOURCEDIR)
+local USE_LOCAL = os.getenv("BREEZE_USE_LOCAL_DEPS") == "1" and os.exists(BREEZE_JS_SOURCEDIR)
 
 if USE_LOCAL then
     print("Using local breeze-js source directory: " .. BREEZE_JS_SOURCEDIR)
