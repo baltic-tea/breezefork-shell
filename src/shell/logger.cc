@@ -21,8 +21,10 @@ void init_logger() {
                                                        sinks.end());
         spdlog::set_default_logger(logger);
         spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
-        spdlog::set_level(spdlog::level::debug);
-        spdlog::flush_on(spdlog::level::info);
+        const bool verbose = GetEnvironmentVariableW(
+                                 L"BREEZE_VERBOSE_LOG", nullptr, 0) > 0;
+        spdlog::set_level(verbose ? spdlog::level::debug : spdlog::level::warn);
+        spdlog::flush_on(spdlog::level::err);
     } catch (const spdlog::spdlog_ex &ex) {
         OutputDebugStringA(ex.what());
     }

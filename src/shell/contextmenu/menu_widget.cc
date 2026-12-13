@@ -400,6 +400,10 @@ void mb_shell::menu_item_normal_widget::reset_appear_animation(float delay) {
 
 void mb_shell::menu_item_normal_widget::reload_icon_img(
     ui::nanovg_context ctx) {
+    if (icon_img && icon_img->id >= 0) {
+        ctx.deleteImage(icon_img->id);
+        icon_img.reset();
+    }
     if (item.icon_bitmap)
         icon_img = ui::LoadBitmapImage(ctx, (HBITMAP)item.icon_bitmap.value());
     else if (item.icon_svg) {
@@ -534,8 +538,10 @@ void mb_shell::menu_item_ownerdraw_widget::reset_appear_animation(float delay) {
 mb_shell::menu_item_custom_widget::menu_item_custom_widget(
     std::shared_ptr<ui::widget> custom_widget)
     : custom_widget(custom_widget) {
-    if (custom_widget)
+    if (custom_widget) {
+        children.reserve(1);
         add_child(custom_widget);
+    }
 }
 
 void mb_shell::menu_item_custom_widget::before_layout() {

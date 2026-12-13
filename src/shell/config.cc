@@ -177,12 +177,12 @@ std::filesystem::path config::data_directory() {
     if (!path) {
         if (auto custom = env("BREEZE_DATA_DIR");
             custom && !custom->empty()) {
-            path = std::filesystem::path(*custom);
+            path = std::filesystem::path(utf8_to_wstring(*custom));
         } else {
             std::filesystem::path base;
             if (auto profile = env("USERPROFILE");
                 profile && !profile->empty()) {
-                base = std::filesystem::path(*profile);
+                base = std::filesystem::path(utf8_to_wstring(*profile));
             } else if (auto home = env("HOME"); home && !home->empty()) {
                 base = std::filesystem::path(*home);
             } else {
