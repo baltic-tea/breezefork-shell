@@ -10,6 +10,7 @@
 #include "shell/entry.h"
 #include "shell/logger.h"
 #include "shell/script/binding_types.hpp"
+#include <algorithm>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -90,33 +91,34 @@ menu_render menu_render::create(int x, int y, menu menu, bool run_js) {
     glfwSwapInterval(config::current->context_menu.vsync ? 1 : 0);
     glfwSetWindowAttrib(rt->window, GLFW_MOUSE_PASSTHROUGH, GLFW_FALSE);
 
-    rt->show();
     auto menu_wid = std::make_shared<mouse_menu_widget_main>(
         menu,
         // convert the x and y to the window coordinates
         x - monitor_info.rcMonitor.left, y - monitor_info.rcMonitor.top);
     context_menu_hooks::set_active_root_menu_widget(menu_wid->menu_wid);
     rt->root->owner_rt = rt.get();
+    rt->root->children.reserve(rt->root->children.size() + 1);
     rt->root->add_child(menu_wid);
-    auto current_js_context =
-        entry::main_window_loop_hook
-            .add_task([&]() {
-                return std::make_shared<js::js_menu_context>(
-                    js::js_menu_context::$from_window(menu.parent_window));
-            })
-            .get();
-
-    js::menu_info_basic_js menu_info{
-        .menu = std::make_shared<js::menu_controller>(menu_wid->menu_wid),
-        .context = current_js_context,
-        .screenside_button =
-            std::make_shared<js::screenside_button_controller>(menu_wid),
-    };
-
+    render.attached_root = menu_wid;
     if (run_js) {
+        auto current_js_context =
+            entry::main_window_loop_hook
+                .add_task([&]() {
+                    return std::make_shared<js::js_menu_context>(
+                        js::js_menu_context::$from_window(menu.parent_window));
+                })
+                .get();
+
+        js::menu_info_basic_js menu_info{
+            .menu = std::make_shared<js::menu_controller>(menu_wid->menu_wid),
+            .context = current_js_context,
+            .screenside_button =
+                std::make_shared<js::screenside_button_controller>(menu_wid),
+        };
+
         spdlog::info("[perf] JS plugins start");
         auto before_js = rt->clock.now();
-        for (auto &listener : menu_callbacks_js) {
+        for (auto &listener : snapshot_menu_callbacks()) {
             // Plugin callbacks can run against an already destroyed JS context
             // (scripts are reloaded asynchronously); a single misbehaving plugin
             // must not be able to abort the whole shell process.
@@ -145,21 +147,57 @@ menu_render::menu_render(std::shared_ptr<ui::render_target> rt,
     : rt(std::move(rt)), selected_menu(selected_menu) {
     current = this;
 }
-menu_render::~menu_render() {
-    if (this->rt) {
-        current = nullptr;
+void menu_render::cleanup_abandoned() {
+    if (rt && attached_root) {
+        bool abandoned = false;
+        {
+            std::lock_guard lock(rt->rt_lock);
+            auto &children = rt->root->children;
+            const auto item = std::find(children.begin(), children.end(), attached_root);
+            if (item != children.end()) {
+                abandoned = true;
+                children.erase(item);
+                rt->root->children_dirty = true;
+            }
+            attached_root->parent = nullptr;
+            const auto detach = [](auto &&self, ui::widget &widget) -> void {
+                widget.owner_rt = nullptr;
+                for (auto &child : widget.children)
+                    if (child)
+                        self(self, *child);
+                for (auto &child : widget.floating)
+                    if (child)
+                        self(self, *child);
+            };
+            detach(detach, *attached_root);
+        }
+        if (abandoned && rt->window) {
+            rt->hide();
+            glfwMakeContextCurrent(nullptr);
+        }
     }
+    attached_root.reset();
+    if (current && *current == this)
+        current.reset();
+}
+menu_render::~menu_render() {
+    cleanup_abandoned();
 }
 menu_render::menu_render(menu_render &&t) {
     current = this;
 
     rt = std::move(t.rt);
+    attached_root = std::move(t.attached_root);
     selected_menu = std::move(t.selected_menu);
     took_keyboard_focus = t.took_keyboard_focus;
 }
 menu_render &menu_render::operator=(menu_render &&t) {
+    if (this == &t)
+        return *this;
+    cleanup_abandoned();
     current = this;
     rt = std::move(t.rt);
+    attached_root = std::move(t.attached_root);
     selected_menu = std::move(t.selected_menu);
     took_keyboard_focus = t.took_keyboard_focus;
     return *this;

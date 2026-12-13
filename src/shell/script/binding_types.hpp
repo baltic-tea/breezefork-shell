@@ -341,17 +341,19 @@ struct window_prop_data {
 
 struct caller_window_data {
     std::vector<window_prop_data> props;
-    int x;
-    int y;
-    int width;
-    int height;
-    bool maximized;
-    bool minimized;
-    bool focused;
-    bool visible;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    bool maximized = false;
+    bool minimized = false;
+    bool focused = false;
+    bool visible = false;
     std::string executable_path;
     std::string title;
     std::string class_name;
+    int64_t hwnd = 0;
+    uint32_t host_pid = 0;
 };
 
 struct js_menu_context {
@@ -575,7 +577,7 @@ struct subproc_result_data {
 
     // 退出码
     // Exit code
-    int code;
+    int code = -1;
 };
 
 // 子进程操作
@@ -865,4 +867,7 @@ namespace mb_shell {
 extern std::vector<
     std::shared_ptr<std::function<void(js::menu_info_basic_js)>>>
     menu_callbacks_js;
+std::vector<std::shared_ptr<std::function<void(js::menu_info_basic_js)>>>
+snapshot_menu_callbacks();
+void clear_menu_callbacks();
 } // namespace mb_shell

@@ -60,6 +60,19 @@ script_context &main_script_context() {
 }
 
 void main() {
+    wchar_t executable_path[MAX_PATH];
+    if (GetModuleFileNameW(NULL, executable_path, MAX_PATH) == 0) {
+        MessageBoxW(NULL, L"Failed to get executable path", L"Error",
+                    MB_ICONERROR);
+        return;
+    }
+
+    std::filesystem::path exe_path(executable_path);
+    auto filename =
+        exe_path.filename().string() |
+        std::views::transform([](char c) { return std::tolower(c); }) |
+        std::ranges::to<std::string>();
+
     set_thread_locale_utf8();
 
     init_logger();
@@ -67,23 +80,18 @@ void main() {
     config::run_config_loader();
 
     std::thread([]() {
-        auto data_dir = config::data_directory();
-        auto script_dir = data_dir / "scripts";
-
-        if (!std::filesystem::exists(script_dir))
+        try {
+            auto script_dir = config::data_directory() / "scripts";
             std::filesystem::create_directories(script_dir);
-
-        main_script_context().watch_folder(script_dir, [&]() {
-            return !context_menu_hooks::block_js_reload.load();
-        });
+            main_script_context().watch_folder(script_dir, []() {
+                return !context_menu_hooks::block_js_reload.load();
+            });
+        } catch (const std::exception &error) {
+            spdlog::error("Plugin startup failed: {}", error.what());
+        } catch (...) {
+            spdlog::error("Plugin startup failed");
+        }
     }).detach();
-
-    wchar_t executable_path[MAX_PATH];
-    if (GetModuleFileNameW(NULL, executable_path, MAX_PATH) == 0) {
-        MessageBoxW(NULL, L"Failed to get executable path", L"Error",
-                    MB_ICONERROR);
-        return;
-    }
 
     auto init_render_global = [&]() {
         std::thread([]() {
@@ -94,12 +102,6 @@ void main() {
             }
         }).detach();
     };
-
-    std::filesystem::path exe_path(executable_path);
-    auto filename =
-        exe_path.filename().string() |
-        std::views::transform([](char c) { return std::tolower(c); }) |
-        std::ranges::to<std::string>();
 
     if (filename == "explorer.exe" || filename == "360filebrowser64.exe" || filename == "desktopmgr64.exe") {
         init_render_global();
@@ -167,8 +169,8 @@ void main() {
             script_ctx.is_js_ready.wait(false);
             spdlog::info("Is js ready: %d", script_ctx.is_js_ready.load());
             try {
-                auto res = syncAwait(script_ctx.eval_string("setInterval(globalThis.showConfigPage, 1300);",
-                                           "asan.js")->await());
+                constexpr auto scenario = "setInterval(globalThis.showConfigPage, 1300);";
+                auto res = syncAwait(script_ctx.eval_string(scenario, "asan.js")->await());
                 spdlog::info("ASAN eval result: {}", res.as<std::string>());
             } catch (const std::exception &e) {
                 spdlog::error("Error in ASAN test thread: {}", e.what());
@@ -178,22 +180,42 @@ void main() {
 }
 } // namespace mb_shell
 
-int APIENTRY DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpvReserved) {
-    switch (fdwReason) {
-    case DLL_PROCESS_ATTACH: {
+#ifndef BREEZE_SHELL_TESTS
+namespace {
+DWORD WINAPI initialize_breeze_shell(void *) noexcept {
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&initialize_breeze_shell),
+                           &pinned)) {
+        OutputDebugStringW(L"Breeze Shell: cannot pin loaded module");
+        return 1;
+    }
+
+    try {
         mb_shell::main();
-        break;
-    }
-    case DLL_PROCESS_DETACH: {
-        // Restore all inline-hooked call-sites before the DLL image is
-        // unmapped, otherwise the patched code jumps into freed memory and
-        // crashes (observed as 0xC0000005 in OneCommander on shutdown).
-        mb_shell::hook_registry::uninstall_all();
-        break;
-    }
+        return 0;
+    } catch (const std::exception &error) {
+        spdlog::error("Breeze Shell initialization failed: {}", error.what());
+    } catch (...) {
+        spdlog::error("Breeze Shell initialization failed");
     }
     return 1;
 }
+}
+
+int APIENTRY DllMain(HINSTANCE, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        // The worker enters after DLL notifications. Never wait here.
+        HANDLE worker = CreateThread(nullptr, 0, initialize_breeze_shell,
+                                     nullptr, 0, nullptr);
+        if (!worker)
+            return FALSE;
+        CloseHandle(worker);
+    }
+    return TRUE;
+}
+#endif
 
 extern "C" __declspec(dllexport) void func() {
     while (true) {

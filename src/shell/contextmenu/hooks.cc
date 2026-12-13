@@ -26,7 +26,10 @@
 
 std::atomic_int mb_shell::context_menu_hooks::block_js_reload = 0;
 
-static auto renderer_thread = mb_shell::task_queue{};
+static mb_shell::task_queue &render_queue() {
+    static mb_shell::task_queue queue;
+    return queue;
+}
 
 namespace {
 std::atomic<void *> current_live_menu_handle = nullptr;
@@ -411,12 +414,13 @@ void mb_shell::context_menu_hooks::clear_active_root_menu_widget(
 std::optional<int>
 mb_shell::track_popup_menu(mb_shell::menu menu, int x, int y,
                            std::function<void(menu_render &)> on_before_show,
-                           bool run_js) {
+                           bool run_js, bool *shown) {
     auto thread_id_orig = GetCurrentThreadId();
     auto previous_foreground = GetForegroundWindow();
     auto previous_focus = GetFocus();
     bool took_keyboard_focus = false;
-    auto selected_menu_future = renderer_thread.add_task([&]() {
+    bool popup_shown = false;
+    auto selected_menu_future = render_queue().add_task([&]() {
         set_thread_name("breeze::renderer_thread");
         try {
             struct live_menu_guard {
@@ -511,17 +515,29 @@ mb_shell::track_popup_menu(mb_shell::menu menu, int x, int y,
                                   WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
             if (on_before_show)
                 on_before_show(menu_render);
-            menu_render.rt->start_loop();
+            try {
+                menu_render.rt->show();
+                popup_shown = true;
+                menu_render.rt->start_loop();
+            } catch (...) {
+                took_keyboard_focus = menu_render.took_keyboard_focus;
+                throw;
+            }
 
             took_keyboard_focus = menu_render.took_keyboard_focus;
             return menu_render.selected_menu;
         } catch (std::exception &e) {
             spdlog::error("Error in track_popup_menu: {}", e.what());
             return std::optional<int>{};
+        } catch (...) {
+            spdlog::error("Unknown error in track_popup_menu");
+            return std::optional<int>{};
         }
     });
     qjs::wait_with_msgloop([&]() { selected_menu_future.wait(); });
 
+    if (shown)
+        *shown = popup_shown;
     auto selected_menu = selected_menu_future.get();
 
     if (took_keyboard_focus)
@@ -574,24 +590,27 @@ void mb_shell::context_menu_hooks::install_NtUserTrackPopupMenuEx_hook() {
             {TPM_VERPOSANIMATION, "TPM_VERPOSANIMATION"},
         };
 
+        bool shown = false;
         try {
-            spdlog::info(
-                "TrackPopupMenuEx called (hMenu={}, flags=0x{:x}({}), x={}, "
-                "y={}, hWnd={}, lptpm={})",
-                (void *)hMenu, uFlags,
-                [](int64_t flags) {
-                    std::string result;
-                    for (const auto &[flag, name] : FLAGS_MAP) {
-                        if (flags & flag) {
-                            if (!result.empty()) {
-                                result += " | ";
+            if (spdlog::should_log(spdlog::level::info)) {
+                spdlog::info(
+                    "TrackPopupMenuEx called (hMenu={}, flags=0x{:x}({}), x={}, "
+                    "y={}, hWnd={}, lptpm={})",
+                    (void *)hMenu, uFlags,
+                    [](int64_t flags) {
+                        std::string result;
+                        for (const auto &[flag, name] : FLAGS_MAP) {
+                            if (flags & flag) {
+                                if (!result.empty()) {
+                                    result += " | ";
+                                }
+                                result += name;
                             }
-                            result += name;
                         }
-                    }
-                    return result;
-                }(uFlags),
-                x, y, (void *)hWnd, lptpm);
+                        return result;
+                    }(uFlags),
+                    x, y, (void *)hWnd, lptpm);
+            }
 
             entry::main_window_loop_hook.install(hWnd);
 
@@ -599,19 +618,23 @@ void mb_shell::context_menu_hooks::install_NtUserTrackPopupMenuEx_hook() {
             menu menu = menu::construct_with_hmenu(hMenu, hWnd);
             perf.end("construct_with_hmenu");
 
-            auto selected_menu = track_popup_menu(menu, x, y);
-            if (selected_menu && !(uFlags & TPM_NONOTIFY) &&
-                !(uFlags & TPM_RETURNCMD) && hWnd) {
-                PostMessageW(hWnd, WM_COMMAND, *selected_menu, 0);
-                PostMessageW(hWnd, WM_NULL, 0, 0);
+            auto selected_menu = track_popup_menu(menu, x, y, {}, true, &shown);
+            if (shown) {
+                if (selected_menu && !(uFlags & TPM_NONOTIFY) &&
+                    !(uFlags & TPM_RETURNCMD) && hWnd) {
+                    PostMessageW(hWnd, WM_COMMAND, *selected_menu, 0);
+                    PostMessageW(hWnd, WM_NULL, 0, 0);
+                }
+                return (int32_t)selected_menu.value_or(0);
             }
-            return (int32_t)selected_menu.value_or(0);
         } catch (const std::exception &e) {
             spdlog::error("TrackPopupMenuEx hook failed: {}", e.what());
         } catch (...) {
             spdlog::error("TrackPopupMenuEx hook failed with an unknown error");
         }
 
+        if (shown)
+            return 0;
         return NtUserTrackHook->call_trampoline<int32_t>(hMenu, uFlags, x, y,
                                                          hWnd, lptpm);
     });

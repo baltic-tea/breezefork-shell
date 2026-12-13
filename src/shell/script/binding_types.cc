@@ -6,12 +6,18 @@
 #include <winstring.h>
 
 #include "binding_types.hpp"
+#include "subproc_internal.h"
+#include "clipboard_internal.h"
+#include "timer_internal.h"
 #include "async_simple/Promise.h"
 #include "binding_types_breeze_ui.h"
 #include "breeze-js/quickjspp.hpp"
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,6 +54,23 @@ using namespace WinToastLib;
 std::vector<
     std::shared_ptr<std::function<void(mb_shell::js::menu_info_basic_js)>>>
     mb_shell::menu_callbacks_js;
+
+namespace mb_shell {
+namespace {
+std::mutex menu_callbacks_mutex;
+}
+
+std::vector<std::shared_ptr<std::function<void(js::menu_info_basic_js)>>>
+snapshot_menu_callbacks() {
+    std::lock_guard lock(menu_callbacks_mutex);
+    return menu_callbacks_js;
+}
+
+void clear_menu_callbacks() {
+    std::lock_guard lock(menu_callbacks_mutex);
+    menu_callbacks_js.clear();
+}
+} // namespace mb_shell
 namespace mb_shell::js {
 namespace {
 std::weak_ptr<qjs::Context> current_js_context() {
@@ -148,8 +171,14 @@ std::function<void()> menu_controller::add_menu_listener(
     };
     auto ptr =
         std::make_shared<std::function<void(menu_info_basic_js)>>(listener_cvt);
-    menu_callbacks_js.push_back(ptr);
-    return [ptr]() { std::erase(menu_callbacks_js, ptr); };
+    {
+        std::lock_guard lock(mb_shell::menu_callbacks_mutex);
+        menu_callbacks_js.push_back(ptr);
+    }
+    return [ptr]() {
+        std::lock_guard lock(mb_shell::menu_callbacks_mutex);
+        std::erase(menu_callbacks_js, ptr);
+    };
 }
 menu_controller::~menu_controller() {}
 int menu_item_controller::get_position() const {
@@ -480,47 +509,176 @@ void menu_controller::close() {
 
     menu->close();
 }
-std::string clipboard::read_text() {
-    if (!OpenClipboard(nullptr))
-        return "";
+namespace {
+const mb_shell::detail::clipboard_ops &win32_clipboard_ops() {
+    static const mb_shell::detail::clipboard_ops ops{
+        .ctx = nullptr,
+        .open_clipboard = [](void *, HWND owner) { return OpenClipboard(owner); },
+        .empty_clipboard = [](void *) { return EmptyClipboard(); },
+        .set_clipboard_data = [](void *, UINT fmt, HANDLE mem) {
+            return SetClipboardData(fmt, mem);
+        },
+        .close_clipboard = [](void *) { return CloseClipboard(); },
+        .get_clipboard_data = [](void *, UINT fmt) {
+            return GetClipboardData(fmt);
+        },
+        .global_lock = [](void *, HANDLE mem) { return GlobalLock(mem); },
+        .global_unlock = [](void *, HANDLE mem, DWORD *out_err) {
+            SetLastError(ERROR_SUCCESS);
+            BOOL rc = GlobalUnlock(mem);
+            if (out_err) {
+                *out_err = GetLastError();
+            }
+            return rc;
+        },
+        .global_size = [](void *, HANDLE mem) { return GlobalSize(mem); },
+        .global_alloc = [](void *, UINT flags, SIZE_T bytes) {
+            return GlobalAlloc(flags, bytes);
+        },
+        .global_free = [](void *, HGLOBAL mem) { return GlobalFree(mem); },
+        .owner_hwnd = [](void *ctx) { return static_cast<HWND>(ctx); },
+    };
+    return ops;
+}
+}  // namespace
+}  // namespace mb_shell::js
 
-    HANDLE hData = GetClipboardData(CF_TEXT);
-    if (hData == nullptr) {
-        CloseClipboard();
-        return "";
+mb_shell::detail::clipboard_copy_result
+mb_shell::detail::put_unicode_clipboard(const std::string &utf8,
+                                        const clipboard_ops &ops,
+                                        std::string &diag_err) {
+    diag_err.clear();
+    if (utf8.find('\0') != std::string::npos) {
+        diag_err = "Clipboard text contains embedded NUL byte";
+        return clipboard_copy_result::failed;
     }
 
-    char *pszText = static_cast<char *>(GlobalLock(hData));
-    std::string text(pszText);
+    HWND owner = ops.owner_hwnd ? ops.owner_hwnd(ops.ctx) : nullptr;
+    if (!owner) {
+        diag_err = "No clipboard owner window";
+        return clipboard_copy_result::failed;
+    }
 
-    GlobalUnlock(hData);
-    CloseClipboard();
-    return text;
+    std::wstring wtext;
+    if (!utf8.empty()) {
+        wtext = mb_shell::utf8_to_wstring(utf8);
+        if (wtext.empty()) {
+            diag_err = "UTF-8 to UTF-16 clipboard conversion failed";
+            return clipboard_copy_result::failed;
+        }
+        if (wtext.find(L'\0') != std::wstring::npos) {
+            diag_err = "Clipboard text contains embedded NUL unit";
+            return clipboard_copy_result::failed;
+        }
+    }
+
+    if (wtext.size() >= (std::numeric_limits<size_t>::max)() / sizeof(wchar_t)) {
+        diag_err = "Clipboard text size overflow";
+        return clipboard_copy_result::failed;
+    }
+
+    const size_t bytes = (wtext.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = ops.global_alloc(ops.ctx, GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        diag_err = "GlobalAlloc failed for CF_UNICODETEXT";
+        return clipboard_copy_result::failed;
+    }
+
+    void *locked = ops.global_lock(ops.ctx, hMem);
+    if (!locked) {
+        ops.global_free(ops.ctx, hMem);
+        diag_err = "GlobalLock failed for CF_UNICODETEXT";
+        return clipboard_copy_result::failed;
+    }
+    std::memcpy(locked, wtext.c_str(), bytes);
+
+    DWORD unlockErr = ERROR_SUCCESS;
+    BOOL unlocked = ops.global_unlock(ops.ctx, hMem, &unlockErr);
+    if (!unlocked && unlockErr != NO_ERROR) {
+        ops.global_free(ops.ctx, hMem);
+        diag_err = "GlobalUnlock failed (err=" + std::to_string(unlockErr) + ")";
+        return clipboard_copy_result::failed;
+    }
+
+    if (!ops.open_clipboard(ops.ctx, owner)) {
+        ops.global_free(ops.ctx, hMem);
+        diag_err = "OpenClipboard failed (err=" + std::to_string(GetLastError()) + ")";
+        return clipboard_copy_result::failed;
+    }
+
+    if (!ops.empty_clipboard(ops.ctx)) {
+        const DWORD error = GetLastError();
+        ops.close_clipboard(ops.ctx);
+        ops.global_free(ops.ctx, hMem);
+        diag_err = "EmptyClipboard failed (err=" + std::to_string(error) + ")";
+        return clipboard_copy_result::failed;
+    }
+
+    if (!ops.set_clipboard_data(ops.ctx, CF_UNICODETEXT, hMem)) {
+        const DWORD error = GetLastError();
+        ops.close_clipboard(ops.ctx);
+        ops.global_free(ops.ctx, hMem);
+        diag_err = "SetClipboardData failed (err=" + std::to_string(error) + ")";
+        return clipboard_copy_result::failed;
+    }
+
+    // Once SetClipboardData succeeds, the OS owns hMem.
+    if (!ops.close_clipboard(ops.ctx)) {
+        diag_err = "CloseClipboard failed after commit (err=" + std::to_string(GetLastError()) + ")";
+        return clipboard_copy_result::committed_close_failed;
+    }
+    return clipboard_copy_result::ok;
+}
+
+std::string mb_shell::detail::read_unicode_clipboard(const clipboard_ops &ops) {
+    if (!ops.open_clipboard(ops.ctx, nullptr))
+        return {};
+    auto close = [](const clipboard_ops *api) { api->close_clipboard(api->ctx); };
+    const std::unique_ptr<const clipboard_ops, decltype(close)> opened(&ops, close);
+
+    HANDLE data = ops.get_clipboard_data(ops.ctx, CF_UNICODETEXT);
+    if (!data)
+        return {};
+    const SIZE_T bytes = ops.global_size(ops.ctx, data);
+    if (bytes < sizeof(wchar_t))
+        return {};
+    auto unlock = [&ops, data](void *) {
+        DWORD ignored = 0;
+        ops.global_unlock(ops.ctx, data, &ignored);
+    };
+    const std::unique_ptr<void, decltype(unlock)> locked(
+        ops.global_lock(ops.ctx, data), unlock);
+    if (!locked)
+        return {};
+    const auto *text = static_cast<const wchar_t *>(locked.get());
+    const auto *end = text + (bytes / sizeof(wchar_t));
+    const auto *terminator = std::find(text, end, L'\0');
+    if (terminator == end)
+        return {};
+    return mb_shell::wstring_to_utf8(std::wstring(text, terminator));
+}
+
+namespace mb_shell::js {
+std::string clipboard::read_text() {
+    return mb_shell::detail::read_unicode_clipboard(win32_clipboard_ops());
 }
 
 void clipboard::write_text(std::string text) {
-    if (!OpenClipboard(nullptr))
-        return;
+    const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>
+        owner(CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                              nullptr, GetModuleHandleW(nullptr), nullptr),
+              DestroyWindow);
+    if (!owner)
+        throw std::runtime_error("Cannot create clipboard owner window");
 
-    EmptyClipboard();
-    HGLOBAL hData = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
-    if (hData == nullptr) {
-        CloseClipboard();
-        return;
-    }
-    std::wstring wtext = utf8_to_wstring(text);
-    HGLOBAL hDataW =
-        GlobalAlloc(GMEM_MOVEABLE, (wtext.size() + 1) * sizeof(wchar_t));
-    if (hDataW == nullptr) {
-        CloseClipboard();
-        return;
-    }
-
-    wchar_t *pszDataW = static_cast<wchar_t *>(GlobalLock(hDataW));
-    wcscpy_s(pszDataW, wtext.size() + 1, wtext.c_str());
-    GlobalUnlock(hDataW);
-    SetClipboardData(CF_UNICODETEXT, hDataW);
-    CloseClipboard();
+    auto ops = win32_clipboard_ops();
+    ops.ctx = owner.get();
+    std::string diagnostic;
+    const auto rc = mb_shell::detail::put_unicode_clipboard(text, ops, diagnostic);
+    if (rc == mb_shell::detail::clipboard_copy_result::failed)
+        throw std::runtime_error(diagnostic);
+    if (rc == mb_shell::detail::clipboard_copy_result::committed_close_failed)
+        spdlog::warn("{}", diagnostic);
 }
 
 std::string network::post(std::string url, std::string data) {
@@ -669,66 +827,293 @@ void network::post_async(std::string url, std::string data,
         }
     }).detach();
 }
-subproc_result_data subproc::run(std::string cmd) {
-    subproc_result_data result;
-    SECURITY_ATTRIBUTES sa;
+namespace {
+void close_kernel_handle(HANDLE h) noexcept {
+    if (h && h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+}
+
+struct kernel_handle_closer {
+    void operator()(HANDLE h) const noexcept { close_kernel_handle(h); }
+};
+
+using owned_kernel_handle = std::unique_ptr<void, kernel_handle_closer>;
+
+struct proc_attr_list_guard {
+    std::vector<uint8_t> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST ptr = nullptr;
+
+    ~proc_attr_list_guard() {
+        if (ptr) {
+            DeleteProcThreadAttributeList(ptr);
+        }
+    }
+};
+
+struct captured_pipe {
+    owned_kernel_handle read_end;
+    std::string &text;
+    DWORD error = ERROR_SUCCESS;
+
+    bool drain() {
+        if (!read_end)
+            return false;
+
+        DWORD available = 0;
+        if (!PeekNamedPipe(read_end.get(), nullptr, 0, nullptr, &available, nullptr)) {
+            fail(GetLastError());
+            return false;
+        }
+        // Drain the currently buffered bytes. A surviving descendant may hold
+        // or keep writing to the pipe after the launched process has exited.
+        char buffer[8192];
+        const DWORD initial = available;
+        while (available > 0) {
+            DWORD count = 0;
+            if (!ReadFile(read_end.get(), buffer,
+                          std::min(available, static_cast<DWORD>(sizeof(buffer))),
+                          &count, nullptr)) {
+                fail(GetLastError());
+                break;
+            }
+            if (!count)
+                break;
+            try {
+                text.append(buffer, count);
+            } catch (const std::bad_alloc &) {
+                fail(ERROR_NOT_ENOUGH_MEMORY);
+                break;
+            } catch (const std::length_error &) {
+                fail(ERROR_NOT_ENOUGH_MEMORY);
+                break;
+            }
+            available -= count;
+        }
+        return initial != available;
+    }
+
+  private:
+    void fail(DWORD code) {
+        if (code != ERROR_BROKEN_PIPE)
+            error = code;
+        read_end.reset();
+    }
+};
+
+std::string format_win32_error(const char *op, DWORD err) {
+    return std::string(op) + " failed (Win32 error " + std::to_string(err) + ")";
+}
+
+std::filesystem::path utf8_path(const std::string &p) {
+    return std::filesystem::path(utf8_to_wstring(p));
+}
+
+std::string read_stream_all(std::ifstream &file, const std::string &path) {
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open file for reading: " + path);
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    if (size >= 0) {
+        file.seekg(0, std::ios::beg);
+        std::string out(static_cast<size_t>(size), '\0');
+        if (size > 0 && !file.read(out.data(), size)) {
+            throw std::runtime_error("Failed to read file: " + path);
+        }
+        return out;
+    }
+    file.clear();
+    std::string out((std::istreambuf_iterator<char>(file)),
+                    std::istreambuf_iterator<char>());
+    if (file.bad()) {
+        throw std::runtime_error("Failed to read file: " + path);
+    }
+    return out;
+}
+} // namespace
+} // namespace mb_shell::js
+
+mb_shell::js::subproc_result_data
+mb_shell::detail::run_subproc_with_timeout(const std::string &cmd,
+                                           uint32_t timeout_ms) {
+    js::subproc_result_data result;
+    result.code = -1;
+
+    std::wstring wcmd = mb_shell::utf8_to_wstring(cmd);
+    if (wcmd.empty()) {
+        result.err = "Empty command";
+        return result;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(SECURITY_ATTRIBUTES);
     sa.bInheritHandle = TRUE;
     sa.lpSecurityDescriptor = nullptr;
 
-    HANDLE hReadPipe, hWritePipe;
-    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0))
+    HANDLE rawOutRead = nullptr, rawOutWrite = nullptr;
+    if (!CreatePipe(&rawOutRead, &rawOutWrite, &sa, 0)) {
+        result.err = js::format_win32_error("CreatePipe(stdout)", GetLastError());
         return result;
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.hStdError = hWritePipe;
-    si.hStdOutput = hWritePipe;
-    si.dwFlags |= STARTF_USESTDHANDLES;
-
-    if (!CreateProcessW(nullptr, utf8_to_wstring(cmd).data(), nullptr, nullptr,
-                        TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(hReadPipe);
-        CloseHandle(hWritePipe);
+    }
+    js::owned_kernel_handle outRead(rawOutRead);
+    js::owned_kernel_handle outWrite(rawOutWrite);
+    if (!SetHandleInformation(outRead.get(), HANDLE_FLAG_INHERIT, 0)) {
+        result.err = js::format_win32_error("SetHandleInformation", GetLastError());
         return result;
     }
 
-    CloseHandle(hWritePipe);
-
-    char buffer[4096];
-    DWORD bytesRead;
-    std::string out;
-    while (ReadFile(hReadPipe, buffer, sizeof(buffer), &bytesRead, nullptr) &&
-           bytesRead > 0) {
-        out.append(buffer, bytesRead);
+    HANDLE rawErrRead = nullptr, rawErrWrite = nullptr;
+    if (!CreatePipe(&rawErrRead, &rawErrWrite, &sa, 0)) {
+        result.err = js::format_win32_error("CreatePipe(stderr)", GetLastError());
+        return result;
+    }
+    js::owned_kernel_handle errRead(rawErrRead);
+    js::owned_kernel_handle errWrite(rawErrWrite);
+    if (!SetHandleInformation(errRead.get(), HANDLE_FLAG_INHERIT, 0)) {
+        result.err = js::format_win32_error("SetHandleInformation", GetLastError());
+        return result;
     }
 
-    CloseHandle(hReadPipe);
+    HANDLE input = CreateFileW(L"NUL", GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (input == INVALID_HANDLE_VALUE) {
+        result.err = js::format_win32_error("CreateFileW(NUL)", GetLastError());
+        return result;
+    }
+    js::owned_kernel_handle nulIn(input);
 
-    DWORD exitCode;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    STARTUPINFOEXW siex{};
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.hStdInput = nulIn.get();
+    siex.StartupInfo.hStdOutput = outWrite.get();
+    siex.StartupInfo.hStdError = errWrite.get();
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    HANDLE inheritHandles[]{nulIn.get(), outWrite.get(), errWrite.get()};
 
-    result.out = out;
-    result.code = exitCode;
+    js::proc_attr_list_guard attrGuard;
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    if (!attrSize) {
+        result.err = js::format_win32_error("InitializeProcThreadAttributeList", GetLastError());
+        return result;
+    }
+    attrGuard.storage.resize(attrSize);
+    auto *list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+        attrGuard.storage.data());
+    if (!InitializeProcThreadAttributeList(list, 1, 0, &attrSize)) {
+        result.err = js::format_win32_error("InitializeProcThreadAttributeList", GetLastError());
+        return result;
+    }
+    attrGuard.ptr = list;
+    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   inheritHandles, sizeof(inheritHandles),
+                                   nullptr, nullptr)) {
+        result.err = js::format_win32_error("UpdateProcThreadAttribute", GetLastError());
+        return result;
+    }
+    siex.lpAttributeList = list;
+    constexpr DWORD creationFlags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
 
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE,
+                        creationFlags, nullptr, nullptr, &siex.StartupInfo,
+                        &pi)) {
+        result.err = js::format_win32_error("CreateProcessW", GetLastError());
+        return result;
+    }
+
+    js::owned_kernel_handle procHandle(pi.hProcess);
+    js::owned_kernel_handle threadHandle(pi.hThread);
+
+    outWrite.reset();
+    errWrite.reset();
+    nulIn.reset();
+
+    js::captured_pipe stdout_pipe{std::move(outRead), result.out};
+    js::captured_pipe stderr_pipe{std::move(errRead), result.err};
+    const auto started = GetTickCount64();
+    DWORD wait_rc = WAIT_TIMEOUT;
+    for (;;) {
+        const bool stdout_ready = stdout_pipe.drain();
+        const bool stderr_ready = stderr_pipe.drain();
+        const auto elapsed = GetTickCount64() - started;
+        DWORD wait_ms = stdout_ready || stderr_ready ? 0 : 5;
+        if (timeout_ms != INFINITE) {
+            const auto remaining = elapsed < timeout_ms ? timeout_ms - elapsed : 0;
+            wait_ms = static_cast<DWORD>(std::min<ULONGLONG>(wait_ms, remaining));
+        }
+        wait_rc = WaitForSingleObject(procHandle.get(), wait_ms);
+        if (wait_rc != WAIT_TIMEOUT || (timeout_ms != INFINITE && elapsed >= timeout_ms))
+            break;
+    }
+
+    auto append_error = [&result](std::string error) {
+        if (!result.err.empty() && result.err.back() != '\n')
+            result.err.push_back('\n');
+        result.err += error;
+    };
+
+    if (wait_rc == WAIT_FAILED) {
+        append_error(js::format_win32_error("WaitForSingleObject", GetLastError()));
+        return result;
+    }
+    if (wait_rc == WAIT_TIMEOUT) {
+        if (TerminateProcess(procHandle.get(), 1))
+            WaitForSingleObject(procHandle.get(), 2000);
+        append_error("[breeze-shell] process timed out");
+        return result;
+    }
+
+    stdout_pipe.drain();
+    stderr_pipe.drain();
+    if (stdout_pipe.error || stderr_pipe.error) {
+        append_error(js::format_win32_error(
+            stdout_pipe.error ? "ReadFile(stdout)" : "ReadFile(stderr)",
+            stdout_pipe.error ? stdout_pipe.error : stderr_pipe.error));
+        return result;
+    }
+
+    DWORD exitCode = 0;
+    if (!GetExitCodeProcess(procHandle.get(), &exitCode)) {
+        result.code = -1;
+        if (!result.err.empty() && result.err.back() != '\n') {
+            result.err.push_back('\n');
+        }
+        result.err += js::format_win32_error("GetExitCodeProcess", GetLastError());
+        return result;
+    }
+
+    result.code = static_cast<int>(exitCode);
     return result;
+}
+
+namespace mb_shell::js {
+subproc_result_data subproc::run(std::string cmd) {
+    return mb_shell::detail::run_subproc_with_timeout(cmd, 30000);
 }
 void subproc::run_async(std::string cmd,
                         std::function<void(subproc_result_data)> callback) {
     std::thread([cmd = std::move(cmd), callback = std::move(callback),
                  weak_ctx = current_js_context()]() mutable {
+        subproc_result_data res;
         try {
-            auto res = run(cmd);
-            enqueue_if_alive(
-                weak_ctx,
-                [callback = std::move(callback), res = std::move(res)]() {
-                    callback(res);
-                });
-        } catch (std::exception &e) {
+            res = mb_shell::detail::run_subproc_with_timeout(cmd, INFINITE);
+        } catch (const std::exception &e) {
             spdlog::error("Error in subproc::run_async: {}", e.what());
+            res.code = -1;
+            res.err = e.what();
+        } catch (...) {
+            spdlog::error("Unknown error in subproc::run_async");
+            res.code = -1;
+            res.err = "Unknown error in subproc::run_async";
         }
+        enqueue_if_alive(
+            weak_ctx,
+            [callback = std::move(callback), res = std::move(res)]() {
+                callback(res);
+            });
     }).detach();
 }
 void menu_controller::clear() {
@@ -743,59 +1128,87 @@ void menu_controller::clear() {
     m->menu_data.items.clear();
 }
 
-void fs::chdir(std::string path) { std::filesystem::current_path(path); }
+void fs::chdir(std::string path) {
+    std::filesystem::current_path(utf8_path(path));
+}
 
-std::string fs::cwd() { return std::filesystem::current_path().string(); }
+std::string fs::cwd() {
+    return wstring_to_utf8(std::filesystem::current_path().wstring());
+}
 
-bool fs::exists(std::string path) { return std::filesystem::exists(path); }
+bool fs::exists(std::string path) {
+    return std::filesystem::exists(utf8_path(path));
+}
 
-bool fs::isdir(std::string path) { return std::filesystem::is_directory(path); }
+bool fs::isdir(std::string path) {
+    return std::filesystem::is_directory(utf8_path(path));
+}
 
 void fs::mkdir(std::string path) {
+    const auto p = utf8_path(path);
     try {
-        std::filesystem::create_directories(path);
-    } catch (std::exception &e) {
-        std::filesystem::create_directory(path);
+        std::filesystem::create_directories(p);
+    } catch (std::exception &) {
+        std::filesystem::create_directory(p);
     }
 }
 
-void fs::rmdir(std::string path) { std::filesystem::remove(path); }
+void fs::rmdir(std::string path) { std::filesystem::remove(utf8_path(path)); }
 
 void fs::rename(std::string old_path, std::string new_path) {
-    std::filesystem::rename(old_path, new_path);
+    std::filesystem::rename(utf8_path(old_path), utf8_path(new_path));
 }
 
-void fs::remove(std::string path) { std::filesystem::remove(path); }
+void fs::remove(std::string path) { std::filesystem::remove(utf8_path(path)); }
 
 void fs::copy(std::string src_path, std::string dest_path) {
     std::filesystem::copy_file(
-        src_path, dest_path, std::filesystem::copy_options::overwrite_existing);
+        utf8_path(src_path), utf8_path(dest_path),
+        std::filesystem::copy_options::overwrite_existing);
 }
 
 void fs::move(std::string src_path, std::string dest_path) {
-    std::filesystem::rename(src_path, dest_path);
+    std::filesystem::rename(utf8_path(src_path), utf8_path(dest_path));
 }
 
 std::string fs::read(std::string path) {
-    std::ifstream file(path, std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(file)),
-                       std::istreambuf_iterator<char>());
+    std::ifstream file(utf8_path(path), std::ios::binary);
+    return read_stream_all(file, path);
 }
 
 void fs::write(std::string path, std::string data) {
-    std::ofstream file(path, std::ios::binary);
-    file.write(data.c_str(), data.length());
+    std::ofstream file(utf8_path(path), std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open file for writing: " + path);
+    }
+    if (!data.empty()) {
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    file.flush();
+    if (!file) {
+        throw std::runtime_error("Failed to write file: " + path);
+    }
 }
 
 std::vector<uint8_t> fs::read_binary(std::string path) {
-    std::ifstream file(path, std::ios::binary);
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(file)),
-                                std::istreambuf_iterator<char>());
+    std::ifstream file(utf8_path(path), std::ios::binary);
+    const std::string raw = read_stream_all(file, path);
+    return std::vector<uint8_t>(raw.begin(), raw.end());
 }
 
 void fs::write_binary(std::string path, std::vector<uint8_t> data) {
-    std::ofstream file(path, std::ios::binary);
-    file.write(reinterpret_cast<const char *>(data.data()), data.size());
+    std::ofstream file(utf8_path(path), std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open file for writing: " + path);
+    }
+    if (!data.empty()) {
+        file.write(reinterpret_cast<const char *>(data.data()),
+                   static_cast<std::streamsize>(data.size()));
+    }
+    file.flush();
+    if (!file) {
+        throw std::runtime_error("Failed to write binary file: " + path);
+    }
 }
 std::string breeze::version() { return BREEZE_VERSION; }
 std::string breeze::data_directory() {
@@ -809,11 +1222,9 @@ bool breeze::should_show_settings_button() {
 }
 std::vector<std::string> fs::readdir(std::string path) {
     std::vector<std::string> result;
-    std::ranges::copy(std::filesystem::directory_iterator(path) |
-                          std::ranges::views::transform([](const auto &entry) {
-                              return entry.path().generic_string();
-                          }),
-                      std::back_inserter(result));
+    for (const auto &entry : std::filesystem::directory_iterator(utf8_path(path))) {
+        result.push_back(wstring_to_utf8(entry.path().generic_wstring()));
+    }
     return result;
 }
 bool breeze::is_light_theme() { return is_light_mode(); }
@@ -1177,8 +1588,14 @@ menu_item_parent_item_controller::append_child_after(
 void subproc::open(std::string path, std::string args) {
     std::wstring wpath = utf8_to_wstring(path);
     std::wstring wargs = utf8_to_wstring(args);
-    ShellExecuteW(nullptr, L"open", wpath.c_str(), wargs.c_str(), nullptr,
-                  SW_SHOWNORMAL);
+    HINSTANCE res = ShellExecuteW(
+        nullptr, L"open", wpath.c_str(), wargs.empty() ? nullptr : wargs.c_str(),
+        nullptr, SW_SHOWNORMAL);
+    const intptr_t code = reinterpret_cast<intptr_t>(res);
+    if (code <= 32) {
+        throw std::runtime_error("ShellExecuteW failed for '" + path +
+                                 "' with code " + std::to_string(code));
+    }
 }
 void subproc::open_async(std::string path, std::string args,
                          std::function<void()> callback) {
@@ -1189,96 +1606,161 @@ void subproc::open_async(std::string path, std::string args,
             open(path, args);
             enqueue_if_alive(
                 weak_ctx, [callback = std::move(callback)]() { callback(); });
-        } catch (std::exception &e) {
+        } catch (const std::exception &e) {
             spdlog::error("Error in subproc::open_async: {}", e.what());
+        } catch (...) {
+            spdlog::error("Unknown error in subproc::open_async");
         }
     }).detach();
 }
 
-struct Timer {
-    // qjs::Value refcounts are not thread-safe: the callable is shared, never copied
-    std::shared_ptr<std::function<void()>> callback;
+namespace {
+using timer_clock = std::chrono::steady_clock;
+
+int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               timer_clock::now().time_since_epoch())
+        .count();
+}
+
+struct timer_payload {
+    std::function<void()> callback;
     std::weak_ptr<qjs::Context> ctx;
-    int delay;
-    int elapsed = 0;
-    bool repeat;
-    int id;
 };
 
-std::mutex timers_mutex;
-std::list<std::unique_ptr<Timer>> timers;
-std::optional<std::thread> timer_thread;
-int next_timer_id = 0;
+struct timer_state {
+    std::mutex mutex;
+    std::condition_variable changed;
+    mb_shell::detail::timer_schedule schedule;
+    std::map<int, timer_payload> payloads;
+    bool stopping = false;
+};
 
-void timer_thread_func() {
-    while (true) {
-        constexpr auto sleep_time = 30;
-        Sleep(sleep_time);
+void run_timers(const std::shared_ptr<timer_state> &state) {
+    std::unique_lock lock(state->mutex);
+    while (!state->stopping) {
+        state->schedule.prune_if([&](int id, const auto &) {
+            auto it = state->payloads.find(id);
+            if (it == state->payloads.end() || it->second.ctx.expired()) {
+                state->payloads.erase(id);
+                return true;
+            }
+            return false;
+        });
 
-        std::vector<std::shared_ptr<std::function<void()>>> callbacks;
-        {
-            std::lock_guard lock(timers_mutex);
-            for (auto &timer : timers) {
-                if (!timer || timer->ctx.expired()) {
-                    timer = nullptr;
-                    continue;
-                }
-                timer->elapsed += sleep_time;
-                if (timer->elapsed >= timer->delay) {
-                    timer->elapsed = 0;
-                    callbacks.push_back(timer->callback);
-                    if (!timer->repeat) {
-                        timer = nullptr;
+        const auto next_ms = state->schedule.next_deadline_ms();
+        if (!next_ms) {
+            state->changed.wait(lock);
+            continue;
+        }
+        const int64_t now = steady_now_ms();
+        if (*next_ms > now) {
+            state->changed.wait_for(
+                lock, std::chrono::milliseconds(*next_ms - now));
+            continue;
+        }
+
+        const auto due = state->schedule.pop_due(now);
+        if (!due)
+            continue;
+        const int id = due->id;
+        auto payload_it = state->payloads.find(id);
+        if (payload_it == state->payloads.end()) {
+            state->schedule.cancel(id);
+            continue;
+        }
+        const auto weak_ctx = payload_it->second.ctx;
+        auto callback = payload_it->second.callback;
+
+        lock.unlock();
+        try {
+            enqueue_if_alive(weak_ctx, [weak = std::weak_ptr(state), id,
+                                        repeat = due->repeat,
+                                        cb = std::move(callback)] {
+                auto state = weak.lock();
+                if (!state)
+                    return;
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (state->stopping || !state->schedule.contains(id))
+                        return;
+                    if (!repeat) {
+                        state->schedule.cancel(id);
+                        state->payloads.erase(id);
                     }
                 }
-            }
-
-            timers.remove_if([](const auto &timer) { return !timer; });
+                try {
+                    cb();
+                } catch (const std::exception &e) {
+                    spdlog::error("Error in timer callback: {}", e.what());
+                } catch (...) {
+                    spdlog::error("Unknown error in timer callback");
+                }
+                if (repeat) {
+                    std::lock_guard lock(state->mutex);
+                    if (state->stopping ||
+                        !state->schedule.finish_dispatch(id, steady_now_ms())) {
+                        state->payloads.erase(id);
+                    } else {
+                        state->changed.notify_one();
+                    }
+                }
+            });
+        } catch (const std::exception &e) {
+            spdlog::error("Failed to queue timer callback: {}", e.what());
+            std::lock_guard lock(state->mutex);
+            state->schedule.cancel(id);
+            state->payloads.erase(id);
         }
-
-        for (const auto &callback : callbacks) {
-            if (!callback)
-                continue;
-            try {
-                (*callback)();
-            } catch (qjs::qjs_context_destroyed_exception &) {
-            } catch (std::exception &e) {
-                spdlog::error("Error in timer callback: {}", e.what());
-            } catch (...) {
-                spdlog::error("Unknown error in timer callback");
-            }
-        }
+        lock.lock();
     }
+}
+
+struct timer_scheduler {
+    std::shared_ptr<timer_state> state = std::make_shared<timer_state>();
+    std::thread worker;
+
+    ~timer_scheduler() {
+        {
+            std::lock_guard lock(state->mutex);
+            state->stopping = true;
+        }
+        state->changed.notify_one();
+        if (worker.joinable())
+            worker.join();
+    }
+};
+
+timer_scheduler &get_timer_scheduler() {
+    static timer_scheduler scheduler;
+    return scheduler;
 }
 
 int add_timer(std::function<void()> callback, int delay, bool repeat) {
-    std::lock_guard lock(timers_mutex);
-    if (!timer_thread) {
-        timer_thread = std::thread(timer_thread_func);
-    }
-
-    auto timer = std::make_unique<Timer>();
-    timer->callback =
-        std::make_shared<std::function<void()>>(std::move(callback));
-    timer->delay = delay;
-    timer->repeat = repeat;
-    timer->ctx = qjs::Context::current->weak_from_this();
-    timer->id = ++next_timer_id;
-    auto id = timer->id;
-    timers.push_back(std::move(timer));
+    auto &scheduler = get_timer_scheduler();
+    auto state = scheduler.state;
+    auto ctx = current_js_context();
+    if (ctx.expired())
+        return 0;
+    std::lock_guard lock(state->mutex);
+    if (!scheduler.worker.joinable())
+        scheduler.worker = std::thread(run_timers, state);
+    const int id = state->schedule.add(steady_now_ms(), delay, repeat);
+    state->payloads.emplace(id, timer_payload{std::move(callback), ctx});
+    state->changed.notify_one();
     return id;
 }
+} // namespace
 
 int infra::setTimeout(std::function<void()> callback, int delay) {
     return add_timer(std::move(callback), delay, false);
 };
 void infra::clearTimeout(int id) {
-    std::lock_guard lock(timers_mutex);
-    for (auto &timer : timers) {
-        if (timer && timer->id == id) {
-            timer = nullptr;
-        }
-    }
+    auto &state = *get_timer_scheduler().state;
+    std::lock_guard lock(state.mutex);
+    state.schedule.cancel(id);
+    state.payloads.erase(id);
+    state.changed.notify_one();
 };
 int infra::setInterval(std::function<void()> callback, int delay) {
     return add_timer(std::move(callback), delay, true);
@@ -1862,17 +2344,30 @@ struct WinToastEventHandler : public IWinToastHandler {
     std::function<void(int)> on_activate = [](int) {};
     std::function<void(WinToastDismissalReason)> on_dismiss =
         [](WinToastDismissalReason) {};
-    void toastActivated() const override {}
-    void toastActivated(int actionIndex) const override {
-        on_activate(actionIndex);
+    std::function<void()> on_finish = []() {};
+    mutable std::atomic<bool> finished{false};
+
+    void finish_once() const {
+        if (!finished.exchange(true))
+            on_finish();
     }
-    void toastActivated(const char *) const override {}
+    void toastActivated() const override { finish_once(); }
+    void toastActivated(int actionIndex) const override {
+        if (!finished.exchange(true)) {
+            on_activate(actionIndex);
+            on_finish();
+        }
+    }
+    void toastActivated(const char *) const override { finish_once(); }
 
     void toastDismissed(WinToastDismissalReason state) const override {
-        on_dismiss(state);
+        if (!finished.exchange(true)) {
+            on_dismiss(state);
+            on_finish();
+        }
     }
 
-    void toastFailed() const override {}
+    void toastFailed() const override { finish_once(); }
 } winToastEventHandler;
 
 static void wintoast_init() {
@@ -1923,15 +2418,18 @@ void notification::send_with_buttons(
     }
 
     auto *handler = new WinToastEventHandler();
-    handler->on_activate = [buttons, handler](int actionIndex) {
-        if (actionIndex >= 0 && actionIndex < buttons.size()) {
-            buttons[actionIndex].second();
+    const auto weak_ctx = current_js_context();
+    handler->on_activate = [buttons, weak_ctx](int actionIndex) {
+        if (actionIndex >= 0 &&
+            actionIndex < static_cast<int>(buttons.size())) {
+            auto cb = buttons[actionIndex].second;
+            enqueue_if_alive(weak_ctx, [cb = std::move(cb)]() { cb(); });
         }
-        delete handler;
     };
-    handler->on_dismiss = [=](WinToastEventHandler::WinToastDismissalReason) {};
+    handler->on_finish = [handler]() { delete handler; };
 
-    WinToast::instance()->showToast(templ, handler);
+    if (WinToast::instance()->showToast(templ, handler) < 0)
+        handler->finish_once();
 }
 
 static void adopt_render_target(ui::widget &widget, ui::render_target *rt) {
@@ -1944,33 +2442,29 @@ static void adopt_render_target(ui::widget &widget, ui::render_target *rt) {
 void menu_controller::append_widget_after(
     std::shared_ptr<mb_shell::js::breeze_ui::js_widget> widget,
     int after_index) {
-    if (!valid())
-        return;
     auto m = $menu.lock();
-    if (!m)
+    if (!m || !widget || !widget->$widget)
         return;
-    m->children_dirty = true;
-    while (after_index < 0) {
-        after_index = m->children.size() + after_index + 1;
-    }
+    std::optional<std::unique_lock<ui::tree_lock>> lock;
+    if (m->owner_rt)
+        lock.emplace(m->owner_rt->rt_lock);
+
+    auto &node = widget->$widget;
+    if (!can_attach_widget(*m, *node))
+        return;
+
+    const auto count = static_cast<std::ptrdiff_t>(m->children.size());
+    const auto index = std::clamp<std::ptrdiff_t>(
+        after_index < 0 ? count + after_index + 1 : after_index, 0, count);
+    m->children.reserve(count + 1);
 
     auto widget_wrapper =
         std::make_shared<mb_shell::menu_item_custom_widget>(widget->$widget);
     widget_wrapper->parent = m.get();
 
-    for (ui::widget *w = m.get(); w; w = w->parent) {
-        if (w->owner_rt) {
-            adopt_render_target(*widget_wrapper, w->owner_rt);
-            break;
-        }
-    }
-
-    if (after_index >= m->children.size()) {
-        m->children.push_back(widget_wrapper);
-    } else {
-        m->children.insert(m->children.begin() + after_index, widget_wrapper);
-    }
-
+    adopt_render_target(*widget_wrapper, m->owner_rt);
+    m->children.insert(m->children.begin() + index, widget_wrapper);
+    m->children_dirty = true;
     m->update_icon_width();
 }
 std::string win32::string_from_resid(std::string str) {
@@ -1983,27 +2477,40 @@ void menu_controller::show_at(int x, int y) {
     if (!valid() || !$menu_detached)
         return;
 
-    std::promise<void> prom;
-    auto fut = prom.get_future();
-    std::thread([x, y, this, &prom]() mutable {
-        std::ignore = mb_shell::track_popup_menu(
-            menu{
-                .is_top_level = true,
-            },
-            x, y,
-            [this, &prom](menu_render &render) {
-                auto menu_new =
-                    render.rt->root->get_child<mouse_menu_widget_main>()
-                        ->menu_wid;
-                menu_new->children = $menu_detached->children;
-                menu_new->children = $menu_detached->children;
-                $menu = menu_new;
-                $menu_detached = nullptr;
-                prom.set_value();
-            },
-            false);
+    std::promise<bool> ready;
+    auto attached = ready.get_future();
+    std::thread([x, y, this, ready = std::move(ready)]() mutable {
+        bool published = false;
+        try {
+            std::ignore = mb_shell::track_popup_menu(
+                menu{.is_top_level = true}, x, y,
+                [this, &ready, &published](menu_render &render) {
+                    auto root = render.rt->root->get_child<mouse_menu_widget_main>();
+                    if (!root || !root->menu_wid)
+                        return;
+                    auto &menu_new = root->menu_wid;
+                    menu_new->children = std::move($menu_detached->children);
+                    for (auto &child : menu_new->children) {
+                        child->parent = menu_new.get();
+                        adopt_render_target(*child, render.rt.get());
+                    }
+                    menu_new->children_dirty = true;
+                    $menu = menu_new;
+                    $menu_detached.reset();
+                    published = true;
+                    ready.set_value(true);
+                },
+                false);
+        } catch (const std::exception &e) {
+            spdlog::error("Detached menu failed: {}", e.what());
+        } catch (...) {
+            spdlog::error("Detached menu failed");
+        }
+        if (!published)
+            ready.set_value(false);
     }).detach();
-    fut.wait();
+    if (!attached.get())
+        throw std::runtime_error("Unable to display detached menu");
 }
 void menu_controller::show_at_cursor() {
     POINT p;

@@ -6,6 +6,8 @@ namespace mb_shell {
 struct script_context : breeze::script_context {
     std::atomic<bool> is_js_ready{false};
 
+    bool builtin_ready = false;
+
     script_context();
     void watch_folder(
         const std::filesystem::path &path,

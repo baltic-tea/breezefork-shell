@@ -246,6 +246,8 @@ mb_shell::perf_counter::perf_counter(std::string name) : name(name) {
     last_end = start;
 }
 void mb_shell::perf_counter::end(std::optional<std::string> block_name) {
+    if (!spdlog::should_log(spdlog::level::info))
+        return;
     auto now = std::chrono::high_resolution_clock::now();
 
     if (block_name) {

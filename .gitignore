@@ -8,3 +8,6 @@ version.rc
 Xenos.log
 _sentry/
 dependencies/glfw/
+
+# Local build directories
+build-*

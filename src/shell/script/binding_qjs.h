@@ -982,6 +982,10 @@ template <> struct qjs::js_traits<mb_shell::js::caller_window_data> {
 
         obj.class_name = js_traits<std::string>::unwrap(ctx, JS_GetPropertyStr(ctx, v, "class_name"));
 
+        obj.hwnd = js_traits<int64_t>::unwrap(ctx, JS_GetPropertyStr(ctx, v, "hwnd"));
+
+        obj.host_pid = js_traits<uint32_t>::unwrap(ctx, JS_GetPropertyStr(ctx, v, "host_pid"));
+
         return obj;
     }
 
@@ -1012,6 +1016,10 @@ template <> struct qjs::js_traits<mb_shell::js::caller_window_data> {
 
         JS_SetPropertyStr(ctx, obj, "class_name", js_traits<std::string>::wrap(ctx, val.class_name));
 
+        JS_SetPropertyStr(ctx, obj, "hwnd", js_traits<int64_t>::wrap(ctx, val.hwnd));
+
+        JS_SetPropertyStr(ctx, obj, "host_pid", js_traits<uint32_t>::wrap(ctx, val.host_pid));
+
         return obj;
     }
 };
@@ -1031,6 +1039,8 @@ template<> struct js_bind<mb_shell::js::caller_window_data> {
                 .fun<&mb_shell::js::caller_window_data::executable_path>("executable_path")
                 .fun<&mb_shell::js::caller_window_data::title>("title")
                 .fun<&mb_shell::js::caller_window_data::class_name>("class_name")
+                .fun<&mb_shell::js::caller_window_data::hwnd>("hwnd")
+                .fun<&mb_shell::js::caller_window_data::host_pid>("host_pid")
             ;
     }
 };

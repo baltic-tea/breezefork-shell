@@ -39,26 +39,24 @@ jobs:
     - name: build-releasedbg
       run: |
         xmake b --yes --verbose inject
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         xmake b --yes --verbose shell
+
+    - name: Build native tests
+      run: |
+        xmake config -v --yes --toolchain=clang-cl --mode=releasedbg --builddir=build-tests
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        xmake b --yes shell_tests
+
+    - name: Run native tests
+      timeout-minutes: 5
+      run: xmake run shell_tests
 
     - name: Upload Artifacts
       uses: actions/upload-artifact@v4.6.0
       with:
         path: ./build/windows/x64/
         name: windows-build
-
-    - name: Setup Scoop
-      uses: MinoruSekine/setup-scoop@v1
-
-    - name: Upload PDBs to Sentry
-      shell: pwsh
-      env:
-        SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
-        SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
-      run: |
-        scoop install sentry-cli
-        sentry-cli debug-files upload --include-sources ./build/windows/x64/
 
     - name: Create Archive
       if: github.event_name == 'release'

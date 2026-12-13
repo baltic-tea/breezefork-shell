@@ -809,6 +809,8 @@ export class caller_window_data {
 	executable_path: string
 	title: string
 	class_name: string
+	hwnd: number
+	host_pid: number
 }
 export class js_menu_context {
 	folder_view?: folder_view_controller | undefined
