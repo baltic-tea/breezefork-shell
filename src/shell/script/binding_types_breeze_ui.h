@@ -21,6 +21,8 @@ bool wants_keyboard_focus(const ui::widget &w);
 } // namespace mb_shell
 
 namespace mb_shell::js {
+bool can_attach_widget(const ui::widget &parent, const ui::widget &child);
+
 struct breeze_ui {
     using rgba_prop = std::optional<std::tuple<float, float, float, float>>;
     struct js_text_widget;

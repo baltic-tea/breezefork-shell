@@ -5,10 +5,13 @@
 #include "shell/contextmenu/contextmenu.h"
 #include "shell/diag.h"
 #include "shell/logger.h"
+#include "shell/utils.h"
 
 #include <algorithm>
-#include <exception>
 #include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <thread>
@@ -50,6 +53,7 @@ module_rejection(script_context &ctx,
 
 script_context::script_context() {
     on_bind.push_back([this]() {
+        builtin_ready = false;
         auto &module = js->addModule("mshell");
         module.function("println", println);
         mshell_bindAll(module);
@@ -64,6 +68,7 @@ script_context::script_context() {
                           .source = "breeze-script.js"});
             return;
         }
+        builtin_ready = true;
     });
 }
 
@@ -92,17 +97,18 @@ void install_worker_terminate_handler() {
 void script_context::watch_folder(const std::filesystem::path &path,
                                   std::function<bool()> on_reload) {
     install_worker_terminate_handler();
-    std::atomic_bool has_update = false;
 
     auto reload_all = [&]() {
         spdlog::info("Reloading all scripts");
         diag::clear_problems("script");
 
-        menu_callbacks_js.clear();
+        clear_menu_callbacks();
         is_js_ready.store(false);
         module_base = path;
         stop_event_loop_in_time(std::chrono::milliseconds(500));
         reset_runtime();
+        if (!builtin_ready)
+            return;
 
         std::vector<std::filesystem::path> files;
         std::ranges::copy(std::filesystem::directory_iterator(path) |
@@ -151,6 +157,7 @@ void script_context::watch_folder(const std::filesystem::path &path,
         is_js_ready.notify_all();
     };
 
+    std::atomic_bool has_update = false;
     while (true) {
         try {
             std::filesystem::create_directories(path);

@@ -276,13 +276,69 @@ __declspec(noinline) void populate_folder_view_context_seh(
 
 namespace mb_shell::js {
 
+namespace {
+caller_window_data populate_caller_window_info(HWND hWnd) {
+    caller_window_data window_info;
+    window_info.host_pid = GetCurrentProcessId();
+    if (!hWnd || !IsWindow(hWnd)) {
+        return window_info;
+    }
+
+    const uintptr_t raw_hwnd = reinterpret_cast<uintptr_t>(hWnd);
+    window_info.hwnd = raw_hwnd <= 9007199254740991ULL
+                           ? static_cast<int64_t>(raw_hwnd)
+                           : 0;
+
+    RECT rect{};
+    if (GetWindowRect(hWnd, &rect)) {
+        window_info.x = rect.left;
+        window_info.y = rect.top;
+        window_info.width = rect.right - rect.left;
+        window_info.height = rect.bottom - rect.top;
+    }
+    window_info.maximized = IsZoomed(hWnd) != FALSE;
+    window_info.minimized = IsIconic(hWnd) != FALSE;
+    window_info.visible = IsWindowVisible(hWnd) != FALSE;
+    window_info.focused = (GetForegroundWindow() == hWnd);
+
+    wchar_t title[256] = {};
+    const int titleLen = GetWindowTextW(
+        hWnd, title, static_cast<int>(sizeof(title) / sizeof(title[0])));
+    if (titleLen > 0) {
+        window_info.title = mb_shell::wstring_to_utf8(
+            std::wstring(title, static_cast<size_t>(titleLen)));
+    }
+
+    char className[256] = {};
+    if (GetClassNameA(hWnd, className, sizeof(className)) > 0) {
+        window_info.class_name = std::string(className);
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hWnd, &pid);
+    if (pid > 0) {
+        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProcess) {
+            wchar_t path[MAX_PATH] = {};
+            DWORD pathLen = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+            if (QueryFullProcessImageNameW(hProcess, 0, path, &pathLen)) {
+                window_info.executable_path = mb_shell::wstring_to_utf8(
+                    std::wstring(path, pathLen));
+            }
+            CloseHandle(hProcess);
+        }
+    }
+    return window_info;
+}
+} // namespace
+
 js_menu_context js_menu_context::$from_window(void *_hwnd) {
     js_menu_context event_data;
     perf_counter perf("js_menu_context::$from_window");
     HWND hWnd = reinterpret_cast<HWND>(_hwnd);
 
     // Check if the foreground window is an edit control
-    char className[256];
+    char className[256] = {};
     auto activeWindowHandle = GetForegroundWindow();
     auto activeWindowThread =
         GetWindowThreadProcessId(activeWindowHandle, nullptr);
@@ -290,14 +346,12 @@ js_menu_context js_menu_context::$from_window(void *_hwnd) {
     AttachThreadInput(activeWindowThread, thisWindowThread, true);
     auto focused_hwnd = GetFocus();
     AttachThreadInput(activeWindowThread, thisWindowThread, false);
-    if (GetClassNameA(focused_hwnd, className, sizeof(className))) {
+    if (focused_hwnd && GetClassNameA(focused_hwnd, className, sizeof(className))) {
         std::string class_name = className;
-        std::printf("Focused window class name: %s\n", class_name.c_str());
-
         if (class_name == "Edit") {
-            std::printf("Focused window is an edit control\n");
             event_data.input_box = std::make_shared<input_box_controller>();
             (*event_data.input_box)->$hwnd = focused_hwnd;
+            event_data.window_info = populate_caller_window_info(hWnd);
             return event_data;
         }
     }
@@ -307,63 +361,7 @@ js_menu_context js_menu_context::$from_window(void *_hwnd) {
     populate_folder_view_context_seh(hWnd, event_data, perf);
     perf.end("IShellBrowser");
 
-    if (hWnd) {
-        // get window position
-        RECT rect;
-        GetWindowRect(hWnd, &rect);
-        caller_window_data window_info;
-        window_info.x = rect.left;
-        window_info.y = rect.top;
-        window_info.width = rect.right - rect.left;
-        window_info.height = rect.bottom - rect.top;
-        // get window title
-        wchar_t title[256];
-        GetWindowTextW(hWnd, title, sizeof(title));
-        window_info.title = mb_shell::wstring_to_utf8(title);
-
-        // get window class name
-        char className[256];
-        if (GetClassNameA(hWnd, className, sizeof(className))) {
-            window_info.class_name = std::string(className);
-        }
-
-        // get executable path
-        DWORD pid;
-        GetWindowThreadProcessId(hWnd, &pid);
-        HANDLE hProcess = OpenProcess(
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-
-        if (hProcess) {
-            wchar_t path[MAX_PATH];
-            if (GetModuleFileNameExW(hProcess, NULL, path, MAX_PATH)) {
-                window_info.executable_path = mb_shell::wstring_to_utf8(path);
-            }
-            CloseHandle(hProcess);
-        }
-
-        // get props
-        // EnumProps
-        // static std::unordered_map<std::string, size_t> prop_map;
-        // prop_map = {};
-        // EnumPropsW(hWnd, [](HWND hWnd, auto lpszString, HANDLE hData) -> BOOL
-        // {
-        //   if (is_memory_readable(lpszString))
-        //     prop_map[mb_shell::wstring_to_utf8(lpszString)] = (size_t)hData;
-        //   else
-        //     prop_map[std::to_string((size_t)lpszString)] = (size_t)hData;
-        //   return TRUE;
-        // });
-
-        // std::ranges::copy(prop_map | std::ranges::views::transform([](auto
-        // &pair)
-        // {
-        //                     return window_prop_data{pair.first, pair.second};
-        //                   }),
-        //                   std::back_inserter(window_info.props));
-
-        event_data.window_info = window_info;
-    }
-
+    event_data.window_info = populate_caller_window_info(hWnd);
     perf.end("Window");
     // event_data.window_titlebar =
     // std::make_shared<window_titlebar_controller>();

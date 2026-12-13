@@ -6,6 +6,7 @@
 #include "breeze_ui/widget.h"
 #include "shell/config.h"
 #include "shell/contextmenu/menu_widget.h"
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -281,22 +282,43 @@ IMPL_CALLBACK_PROP(breeze_ui::js_textbox_widget, ui::textbox_widget,
                    on_key_down,
                    std::function<bool(int, bool, bool, bool, bool)>)
 
+bool can_attach_widget(const ui::widget &parent, const ui::widget &child) {
+    if (child.parent || child.owner_rt || &parent == &child)
+        return false;
+    const auto contains = [&parent](auto &&self, const ui::widget &node) -> bool {
+        if (&parent == &node)
+            return true;
+        for (const auto &descendant : node.children) {
+            if (descendant && self(self, *descendant))
+                return true;
+        }
+        for (const auto &descendant : node.floating) {
+            if (descendant && self(self, *descendant))
+                return true;
+        }
+        return false;
+    };
+    return !contains(contains, child);
+}
+
 void breeze_ui::js_widget::append_child_after(std::shared_ptr<js_widget> child,
                                               int after_index) {
-    if (!$widget)
+    if (!$widget || !child || !child->$widget)
         return;
     auto lock = $rt_lock();
-    if (child && child->$widget) {
-        set_owner_rt_recursive(child->$widget, $widget->owner_rt);
-        $widget->children_dirty = true;
-        $widget->needs_repaint = true;
-        if (after_index < 0) {
-            after_index = $widget->children.size() + after_index + 1;
-        }
-        $widget->children.insert(
-            $widget->children.begin() + std::max(0, after_index),
-            std::dynamic_pointer_cast<ui::widget>(child->$widget));
-    }
+    auto &node = child->$widget;
+    if (!can_attach_widget(*$widget, *node))
+        return;
+
+    auto &children = $widget->children;
+    const auto count = static_cast<std::ptrdiff_t>(children.size());
+    const auto index = std::clamp<std::ptrdiff_t>(
+        after_index < 0 ? count + after_index + 1 : after_index, 0, count);
+    children.insert(children.begin() + index, node);
+    node->parent = $widget.get();
+    set_owner_rt_recursive(node, $widget->owner_rt);
+    $widget->children_dirty = true;
+    $widget->needs_repaint = true;
 }
 
 void breeze_ui::js_widget::append_child(std::shared_ptr<js_widget> child) {
@@ -308,19 +330,16 @@ void breeze_ui::js_widget::prepend_child(std::shared_ptr<js_widget> child) {
 }
 
 void breeze_ui::js_widget::remove_child(std::shared_ptr<js_widget> child) {
-    if (!$widget)
+    if (!$widget || !child || !child->$widget)
         return;
     auto lock = $rt_lock();
-    if (child && child->$widget) {
-        set_owner_rt_recursive(child->$widget, nullptr);
-        auto it = std::find($widget->children.begin(), $widget->children.end(),
-                            child->$widget);
-        if (it != $widget->children.end()) {
-            $widget->children.erase(it);
-            $widget->children_dirty = true;
-            $widget->needs_repaint = true;
-        }
-    }
+    auto &node = child->$widget;
+    const auto &children = $widget->children;
+    if (std::find(children.begin(), children.end(), node) == children.end())
+        return;
+
+    $widget->remove_child(node);
+    set_owner_rt_recursive(node, nullptr);
 }
 
 IMPL_ANIMATED_PROP(breeze_ui::js_widget, ui::widget, x, float)
